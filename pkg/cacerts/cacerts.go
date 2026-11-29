@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/harvester/rancherd/pkg/tpm"
-	"github.com/rancher/system-agent/pkg/applyinator"
 	"github.com/rancher/wrangler/v3/pkg/randomtoken"
 	"github.com/sirupsen/logrus"
 )
@@ -202,29 +201,6 @@ func checkHMACHeader(HMACHeader string, token string, nonce string, data []byte)
 	}
 
 	return nil
-}
-
-func ToUpdateCACertificatesInstruction() (*applyinator.OneTimeInstruction, error) {
-	cmd := "update-ca-certificates"
-
-	instruction := &applyinator.OneTimeInstruction{}
-	instruction.Name = "update-ca-certificates"
-	instruction.Command = cmd
-	instruction.SaveOutput = true
-	return instruction, nil
-}
-
-func ToFile(server, token string) (*applyinator.File, error) {
-	cacert, _, err := CACerts(server, token, true)
-	if err != nil {
-		return nil, err
-	}
-
-	return &applyinator.File{
-		Content:     base64.StdEncoding.EncodeToString(cacert),
-		Path:        "/etc/pki/trust/anchors/embedded-rancher-ca.pem",
-		Permissions: "0644",
-	}, nil
 }
 
 func hashHex(token []byte) string {

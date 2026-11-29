@@ -1,162 +1,155 @@
 package plan
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/rancher/system-agent/pkg/applyinator"
-	"golang.org/x/mod/semver"
+	"github.com/sirupsen/logrus"
 
-	"github.com/harvester/rancherd/pkg/cacerts"
 	"github.com/harvester/rancherd/pkg/config"
-	"github.com/harvester/rancherd/pkg/discovery"
-	"github.com/harvester/rancherd/pkg/join"
 	"github.com/harvester/rancherd/pkg/kubectl"
 	"github.com/harvester/rancherd/pkg/probe"
-	"github.com/harvester/rancherd/pkg/rancher"
 	"github.com/harvester/rancherd/pkg/registry"
 	"github.com/harvester/rancherd/pkg/resources"
+	"github.com/harvester/rancherd/pkg/roles"
 	"github.com/harvester/rancherd/pkg/runtime"
+	"github.com/harvester/rancherd/pkg/token"
 	"github.com/harvester/rancherd/pkg/versions"
 )
 
 type plan applyinator.Plan
 
-func toInitPlan(config *config.Config, dataDir string) (*applyinator.Plan, error) {
-	if err := assignTokenIfUnset(config); err != nil {
+// toInitPlan starts the cluster. It installs and starts the runtime, serves
+// harvester-cluster-repo from clusterRepoConfig, writes the cluster token
+// Secret and applies the bootstrap resources, in that order.
+func toInitPlan(cfg *config.Config, dataDir, clusterRepoConfig string) (*applyinator.Plan, error) {
+	if err := assignTokenIfUnset(cfg); err != nil {
+		return nil, err
+	}
+	k8sVersion, err := versions.K8sVersion(cfg.KubernetesVersion)
+	if err != nil {
+		return nil, err
+	}
+	runtimeName := config.GetRuntime(k8sVersion)
+
+	p := plan{}
+	if err := p.addFile(runtime.ToFile(&cfg.RuntimeConfig, runtimeName, "")); err != nil {
+		return nil, err
+	}
+	if err := p.addFile(runtime.ToBootstrapFile(runtimeName)); err != nil {
+		return nil, err
+	}
+	if err := p.addFile(registry.ToFile(cfg.Registries, runtimeName)); err != nil {
+		return nil, err
+	}
+	if err := p.addInstruction(runtime.ToInstruction(cfg.RuntimeInstallerImage, cfg.SystemDefaultRegistry, k8sVersion)); err != nil {
+		return nil, err
+	}
+	if err := p.addInstruction(probe.ToInstruction()); err != nil {
 		return nil, err
 	}
 
-	plan := plan{}
-	if err := plan.addFiles(config, dataDir); err != nil {
+	repo, err := resources.ToHarvesterClusterRepoFile(clusterRepoConfig, resources.GetHarvesterClusterRepoManifests(dataDir))
+	if err != nil {
+		return nil, err
+	}
+	if repo != nil {
+		p.Files = append(p.Files, *repo)
+		if err := p.addInstruction(resources.ToHarvesterClusterRepoInstruction(k8sVersion, dataDir)); err != nil {
+			return nil, err
+		}
+		if err := p.addInstruction(resources.ToWaitHarvesterClusterRepoInstruction(k8sVersion)); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := p.addInstruction(token.ToInstruction(k8sVersion)); err != nil {
 		return nil, err
 	}
 
-	if err := plan.addInstructions(config, dataDir); err != nil {
+	bootstrap, err := resources.ToFile(cfg.Resources, resources.GetBootstrapManifests(dataDir))
+	if err != nil {
 		return nil, err
 	}
-
-	if err := plan.addProbes(config); err != nil {
-		return nil, err
+	if bootstrap != nil {
+		p.Files = append(p.Files, *bootstrap)
+		if err := p.addInstruction(resources.ToInstruction(k8sVersion, dataDir)); err != nil {
+			return nil, err
+		}
 	}
 
-	return (*applyinator.Plan)(&plan), nil
+	p.addPrePostInstructions(cfg, k8sVersion)
+	p.Probes = probe.AllProbes(runtimeName)
+	return (*applyinator.Plan)(&p), nil
 }
 
-func toJoinPlan(cfg *config.Config, dataDir string) (*applyinator.Plan, error) {
+// toJoinPlan installs the runtime and points it at the supervisor of the
+// cluster.
+func toJoinPlan(cfg *config.Config) (*applyinator.Plan, error) {
 	if cfg.Server == "" {
 		return nil, fmt.Errorf("server is required in config for all roles besides cluster-init")
 	}
 	if cfg.Token == "" {
 		return nil, fmt.Errorf("token is required in config for all roles besides cluster-init")
 	}
-
-	plan := plan{}
-	if err := plan.addFile(cacerts.ToFile(cfg.Server, cfg.Token)); err != nil {
-		return nil, err
-	}
-	if err := plan.addFile(join.ToScriptFile(cfg, dataDir)); err != nil {
-		return nil, err
-	}
-	if err := plan.addInstruction(cacerts.ToUpdateCACertificatesInstruction()); err != nil {
-		return nil, err
-	}
-	if err := plan.addInstruction(join.ToInstruction(cfg, dataDir)); err != nil {
-		return nil, err
-	}
-	if err := plan.addInstruction(probe.ToInstruction()); err != nil {
-		return nil, err
-	}
-	if err := plan.addProbesForJoin(cfg); err != nil {
-		return nil, err
-	}
-
-	return (*applyinator.Plan)(&plan), nil
-}
-
-func ToPlan(ctx context.Context, config *config.Config, dataDir string) (*applyinator.Plan, error) {
-	newCfg := *config
-	if err := discovery.DiscoverServerAndRole(ctx, &newCfg); err != nil {
-		return nil, err
-	}
-	if newCfg.Role == "cluster-init" {
-		return toInitPlan(&newCfg, dataDir)
-	}
-	return toJoinPlan(&newCfg, dataDir)
-}
-
-func (p *plan) addInstructions(cfg *config.Config, dataDir string) error {
 	k8sVersion, err := versions.K8sVersion(cfg.KubernetesVersion)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	runtimeName := config.GetRuntime(k8sVersion)
 
-	if err := p.addInstruction(runtime.ToInstruction(cfg.RuntimeInstallerImage, cfg.SystemDefaultRegistry, k8sVersion)); err != nil {
-		return err
-	}
-
-	if err := p.addInstruction(probe.ToInstruction()); err != nil {
-		return err
-	}
-
-	rancherVersion, err := versions.RancherVersion(cfg.RancherVersion)
+	server, err := runtime.SupervisorURL(cfg.Server, runtimeName)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := p.addInstruction(rancher.ToInstruction(cfg.RancherInstallerImage, cfg.SystemDefaultRegistry, k8sVersion, rancherVersion, dataDir)); err != nil {
-		return err
-	}
-
-	if err := p.addInstruction(rancher.ToWaitRancherInstruction(cfg.RancherInstallerImage, cfg.SystemDefaultRegistry, k8sVersion)); err != nil {
-		return err
+	if !token.HasCAHash(cfg.Token) {
+		logrus.Warnf("The token has no CA hash, so this node trusts whatever certificate %s presents on first contact. "+
+			"Join with the full token from 'rancherd get-token --full' to verify the cluster CA.", server)
 	}
 
-	if err := p.addInstruction(rancher.ToWaitRancherWebhookInstruction(cfg.RancherInstallerImage, cfg.SystemDefaultRegistry, k8sVersion)); err != nil {
-		return err
+	p := plan{}
+	if err := p.addFile(runtime.ToFile(&cfg.RuntimeConfig, runtimeName, server)); err != nil {
+		return nil, err
 	}
-
-	if err := p.addInstruction(rancher.ToWaitClusterClientSecretInstruction(cfg.RancherInstallerImage, cfg.SystemDefaultRegistry, k8sVersion)); err != nil {
-		return err
+	if err := p.addFile(registry.ToFile(cfg.Registries, runtimeName)); err != nil {
+		return nil, err
 	}
-
-	// If clusterrepo check fails, it waits 5 minutes and retries.
-	// Install harvester-cluster-repo deployment before clusterrepo,
-	// so we can avoid the 5 minutes waiting time.
-	if err := p.addInstruction(resources.ToHarvesterClusterRepoInstruction(cfg.RancherInstallerImage, cfg.SystemDefaultRegistry, k8sVersion, dataDir)); err != nil {
-		return err
+	if err := p.addInstruction(joinInstruction(cfg, k8sVersion)); err != nil {
+		return nil, err
 	}
-
-	if err := p.addInstruction(resources.ToWaitHarvesterClusterRepoInstruction(k8sVersion)); err != nil {
-		return err
+	if err := p.addInstruction(probe.ToInstruction()); err != nil {
+		return nil, err
 	}
+	p.Probes = probe.ProbesForJoin(&cfg.RuntimeConfig)
+	return (*applyinator.Plan)(&p), nil
+}
 
-	if err := p.addInstruction(resources.ToInstruction(cfg.RancherInstallerImage, cfg.SystemDefaultRegistry, k8sVersion, dataDir)); err != nil {
-		return err
+// joinInstruction installs the runtime as a server for a server role and as an
+// agent for a worker-only role. An etcd-only or control-plane-only node needs
+// disable flags that rancherd does not write.
+func joinInstruction(cfg *config.Config, k8sVersion string) (*applyinator.OneTimeInstruction, error) {
+	etcd := roles.IsEtcd(cfg.Role)
+	controlPlane := roles.IsControlPlane(cfg.Role)
+	switch {
+	case etcd && controlPlane:
+		return runtime.ToInstruction(cfg.RuntimeInstallerImage, cfg.SystemDefaultRegistry, k8sVersion)
+	case etcd || controlPlane:
+		return nil, fmt.Errorf("role (%s) is not supported to join a cluster, use server or agent", cfg.Role)
+	case roles.IsWorker(cfg.Role):
+		return runtime.ToAgentInstruction(cfg.RuntimeInstallerImage, cfg.SystemDefaultRegistry, k8sVersion)
 	}
+	return nil, fmt.Errorf("invalid role (%s) defined", cfg.Role)
+}
 
-	if err := p.addInstruction(rancher.ToWaitSUCInstruction(cfg.RancherInstallerImage, cfg.SystemDefaultRegistry, k8sVersion)); err != nil {
-		return err
+func ToPlan(cfg *config.Config, dataDir string) (*applyinator.Plan, error) {
+	newCfg := *cfg
+	if newCfg.Server == "" && newCfg.Role == "server" {
+		newCfg.Role = "cluster-init"
 	}
-
-	// Rancher added stv-aggregation secret to system-agent-upgrader plan from v2.11.0.
-	// We need to create the secret to make the plan ready.
-	// https://github.com/rancher/rancher/commit/235c2c6a495743dfecafe40b5440fc96b67e2b43
-	if semver.Compare(cfg.RancherVersion, "v2.11.0-alpha") >= 0 {
-		if err := p.addInstruction(rancher.ToCreateStvAggregationSecret(k8sVersion)); err != nil {
-			return err
-		}
+	if newCfg.Role == "cluster-init" {
+		return toInitPlan(&newCfg, dataDir, resources.HarvesterClusterRepoConfig)
 	}
-
-	if err := p.addInstruction(rancher.ToWaitSUCPlanInstruction(cfg.RancherInstallerImage, cfg.SystemDefaultRegistry, k8sVersion)); err != nil {
-		return err
-	}
-
-	if err := p.addInstruction(runtime.ToWaitKubernetesInstruction(cfg.RuntimeInstallerImage, cfg.SystemDefaultRegistry, k8sVersion)); err != nil {
-		return err
-	}
-
-	p.addPrePostInstructions(cfg, k8sVersion)
-	return nil
+	return toJoinPlan(&newCfg)
 }
 
 func (p *plan) addPrePostInstructions(cfg *config.Config, k8sVersion string) {
@@ -188,61 +181,10 @@ func (p *plan) addInstruction(instruction *applyinator.OneTimeInstruction, err e
 	return nil
 }
 
-func (p *plan) addFiles(cfg *config.Config, dataDir string) error {
-	k8sVersions, err := versions.K8sVersion(cfg.KubernetesVersion)
-	if err != nil {
-		return err
-	}
-	runtimeName := config.GetRuntime(k8sVersions)
-
-	// config.yaml
-	if err := p.addFile(runtime.ToFile(&cfg.RuntimeConfig, runtimeName, true)); err != nil {
-		return err
-	}
-
-	// bootstrap config.yaml
-	if err := p.addFile(runtime.ToBootstrapFile(runtimeName)); err != nil {
-		return err
-	}
-
-	// registries.yaml
-	if err := p.addFile(registry.ToFile(cfg.Registries, runtimeName)); err != nil {
-		return err
-	}
-
-	// harvester-cluster-repo manifests
-	if err := p.addFile(resources.ToHarvesterClusterRepoFile(resources.GetHarvesterClusterRepoManifests(dataDir))); err != nil {
-		return err
-	}
-
-	// bootstrap manifests
-	if err := p.addFile(resources.ToBootstrapFile(cfg, resources.GetBootstrapManifests(dataDir))); err != nil {
-		return err
-	}
-
-	// rancher values.yaml
-	return p.addFile(rancher.ToFile(cfg, dataDir))
-
-}
-
 func (p *plan) addFile(file *applyinator.File, err error) error {
 	if err != nil || file == nil {
 		return err
 	}
 	p.Files = append(p.Files, *file)
-	return nil
-}
-
-func (p *plan) addProbesForJoin(cfg *config.Config) error {
-	p.Probes = probe.ProbesForJoin(&cfg.RuntimeConfig)
-	return nil
-}
-
-func (p *plan) addProbes(cfg *config.Config) error {
-	k8sVersion, err := versions.K8sVersion(cfg.KubernetesVersion)
-	if err != nil {
-		return err
-	}
-	p.Probes = probe.AllProbes(config.GetRuntime(k8sVersion))
 	return nil
 }

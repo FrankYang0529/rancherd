@@ -11,12 +11,12 @@ func NewResetAdmin() *cobra.Command {
 	r := &ResetAdmin{}
 	cmd := &cobra.Command{
 		Use:   "reset-admin",
-		Short: "Bootstrap and reset admin password",
+		Short: "Reset the Harvester admin password",
 		RunE:  r.Run,
 	}
 
-	cmd.Flags().StringVar(&r.Password, "password", os.Getenv("PASSWORD"), "Password for Rancher login")
-	cmd.Flags().StringVar(&r.PasswordFile, "password-file", os.Getenv("PASSWORD_FILE"), "Password for Rancher login, from file")
+	cmd.Flags().StringVar(&r.Password, "password", os.Getenv("PASSWORD"), "New admin password; a random one is generated when unset")
+	cmd.Flags().StringVar(&r.PasswordFile, "password-file", os.Getenv("PASSWORD_FILE"), "File holding the new admin password")
 	cmd.Flags().StringVar(&r.Kubeconfig, "kubeconfig", os.Getenv("KUBECONFIG"), "Kubeconfig file")
 
 	return cmd

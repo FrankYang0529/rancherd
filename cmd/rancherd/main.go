@@ -12,13 +12,13 @@ import (
 	"github.com/harvester/rancherd/cmd/rancherd/probe"
 	"github.com/harvester/rancherd/cmd/rancherd/resetadmin"
 	"github.com/harvester/rancherd/cmd/rancherd/retry"
-	"github.com/harvester/rancherd/cmd/rancherd/upgrade"
+	"github.com/harvester/rancherd/cmd/rancherd/writeclustertoken"
 )
 
 func main() {
 	root := &cobra.Command{
 		Use:  "rancherd",
-		Long: "Bootstrap Rancher and k3s/rke2 on a node",
+		Long: "Bootstrap k3s/rke2 on a node",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return cmd.Help()
 		},
@@ -30,7 +30,7 @@ func main() {
 		resetadmin.NewResetAdmin(),
 		probe.NewProbe(),
 		retry.NewRetry(),
-		upgrade.NewUpgrade(),
+		writeclustertoken.NewWriteClusterToken(),
 		info.NewInfo(),
 		gettpmhash.NewGetTPMHash(),
 	)
