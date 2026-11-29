@@ -8,15 +8,12 @@ import (
 	"sync"
 
 	"github.com/sirupsen/logrus"
-	"gopkg.in/yaml.v3"
 )
 
 var (
-	cachedK8sVersion     = map[string]string{}
-	cachedOSVersion      = map[string]string{}
-	cachedRancherVersion = map[string]string{}
-	cachedLock           sync.Mutex
-	redirectClient       = &http.Client{
+	cachedK8sVersion = map[string]string{}
+	cachedLock       sync.Mutex
+	redirectClient   = &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -85,87 +82,4 @@ func K8sVersion(kubernetesVersion string) (string, error) {
 	cachedK8sVersion[kubernetesVersion] = resolved
 	logrus.Infof("Resolving Kubernetes version [%s] to %s from %s ", kubernetesVersion, resolved, versionOrURL)
 	return resolved, nil
-}
-
-func RancherVersion(rancherVersion string) (string, error) {
-	cachedLock.Lock()
-	defer cachedLock.Unlock()
-
-	cached, ok := cachedRancherVersion[rancherVersion]
-	if ok {
-		return cached, nil
-	}
-
-	versionOrURL, isURL := getVersionOrURL("https://releases.rancher.com/server-charts/%s/index.yaml", "stable", rancherVersion)
-	if !isURL {
-		return versionOrURL, nil
-	}
-
-	resp, err := http.Get(versionOrURL)
-	if err != nil {
-		return "", fmt.Errorf("getting rancher channel version from (%s): %w", versionOrURL, err)
-	}
-	defer func() {
-		if err := resp.Body.Close(); err != nil {
-			logrus.Errorf("failed to close response body: %v", err)
-		}
-	}()
-
-	index := &chartIndex{}
-	if err := yaml.NewDecoder(resp.Body).Decode(index); err != nil {
-		return "", fmt.Errorf("unmarshalling rancher channel version from (%s): %w", versionOrURL, err)
-	}
-
-	versions := index.Entries["rancher"]
-	if len(versions) == 0 {
-		return "", fmt.Errorf("failed to find version for rancher chart at (%s)", versionOrURL)
-	}
-
-	version := "v" + versions[0].Version
-
-	logrus.Infof("Resolving RancherVersion version [%s] to %s from %s ", rancherVersion, version, versionOrURL)
-	cachedRancherVersion[rancherVersion] = version
-	return version, nil
-}
-
-func RancherOSVersion(rancherOSVersion string) (string, error) {
-	cachedLock.Lock()
-	defer cachedLock.Unlock()
-
-	cached, ok := cachedOSVersion[rancherOSVersion]
-	if ok {
-		return cached, nil
-	}
-
-	urlFormat := "https://github.com/rancher/os2/releases/%s"
-	versionOrURL, isURL := getVersionOrURL(urlFormat, "latest", rancherOSVersion)
-	if !isURL {
-		return versionOrURL, nil
-	}
-
-	resp, err := redirectClient.Get(versionOrURL)
-	if err != nil {
-		return "", fmt.Errorf("getting channel version from (%s): %w", versionOrURL, err)
-	}
-	defer func() {
-		if err := resp.Body.Close(); err != nil {
-			logrus.Errorf("failed to close response body: %v", err)
-		}
-	}()
-
-	url, err := resp.Location()
-	if err != nil {
-		return "", fmt.Errorf("getting channel version URL from (%s): %w", versionOrURL, err)
-	}
-
-	resolved := "rancher/os2:" + path.Base(url.Path)
-	cachedOSVersion[rancherOSVersion] = resolved
-	logrus.Infof("Resolving RancherOS version [%s] to %s from %s ", rancherOSVersion, resolved, versionOrURL)
-	return resolved, nil
-}
-
-type chartIndex struct {
-	Entries map[string][]struct {
-		Version string `yaml:"version"`
-	} `yaml:"entries"`
 }
